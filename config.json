@@ -1,0 +1,4 @@
+{
+  "core_clip_loader_types": ["minimax"],
+  "empty_metal_cache_before_sampling": true
+}
