@@ -43,6 +43,19 @@ CLIP Loader (droppable) ──clip──► H3 conditioning node ──condition
 
 At the drop: Metal allocated 14.9 -> 0.1 GiB, Metal driver 50.3 -> 1.3 GiB, system available 26.7 -> 78.7 GiB. Most of the saving is Metal's pool, which grows while the encoder reads reference pictures and is not returned without `empty_cache()`.
 
+## Measured on video (MiniMax H3 Ref2VA, NVFP4 encoder, automatic mode, same seeds)
+
+| | Ref2VA chain, 243 frames, 800x448 | | Ref2VA 124 frames 1024x576 + latent upscale to 1536x864 | |
+|---|---|---|---|---|
+| | before | automatic drop | before | automatic drop |
+| Time | 142 s | 141 s | 744 s | 709 s |
+| Peak compressed memory | 22 GB | 0.4 GB | 42 GB | 26 GB |
+| Swap growth | 0.1 GB | 0.3 GB | 14 GB | 3 GB |
+| Worst pressure | normal | normal | critical | critical, briefly |
+| Output | | byte-identical | | byte-identical |
+
+Before the first sampling pass of the upscale graph, the Metal driver held 76 GiB; emptying the cache took it to 1.8 GiB and raised system available from 10 to 26 GiB. With ComfyUI's cache set to keep nothing, the encoder had already been released by then: the saving came from returning Metal's pool. The upscale refine pass itself (int8 diffusion model plus 1536x864x124 activations and the VAE decode) still peaks near the limit on 96 GB.
+
 ## Trade
 
 Each run reloads the encoder from disk, in exchange for its whole size being free during sampling. On a memory-limited Mac that is usually faster overall, because it avoids compression and swap.
