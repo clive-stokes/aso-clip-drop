@@ -50,3 +50,7 @@ Each run reloads the encoder from disk, in exchange for its whole size being fre
 ## Install
 
 Clone into `ComfyUI/custom_nodes/` and restart ComfyUI. No extra dependencies (`psutil` ships with ComfyUI). Automatic mode is on for the `minimax` CLIP type by default; edit `config.json` to change it.
+
+## Licence
+
+GPL-3.0, the same as ComfyUI and ComfyUI-AppleSilicon-Optimized. See `LICENSE`.
