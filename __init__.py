@@ -110,7 +110,7 @@ def drop_all(reason):
     gc.collect()
     mm.soft_empty_cache(force=True)
     after = _mem()
-    freed = f"freed {', '.join(h.clip_name for h in held)}" if held else "emptied the Metal cache (no encoder held)"
+    freed = f"freed {', '.join(h.clip_name for h in held)}" if held else "no encoder left to free (ComfyUI already released it, as it does with --cache-none); returned Metal's cached memory to macOS"
     rep = f"CLIP Drop ({reason}): {freed} in {time.time() - t0:.1f}s. {_fmt(before, after)}"
     log.info(rep)
     return rep
@@ -175,6 +175,8 @@ _core_load_models_gpu = mm.load_models_gpu
 
 
 def _load_models_gpu(models, *args, **kwargs):
+    if any(getattr(m.model, "dropped_by_model_drop", False) for m in models):
+        raise RuntimeError("Drop Model freed this diffusion model earlier. Run ComfyUI with --cache-none, or change its loader so it loads again.")
     if any(isinstance(m.model, comfy.model_base.BaseModel) for m in models):
         drop_all("before sampling")
     return _core_load_models_gpu(models, *args, **kwargs)
@@ -242,5 +244,78 @@ class DropCLIP:
         return (value, rep)
 
 
-NODE_CLASS_MAPPINGS = {"DroppableCLIPLoader": DroppableCLIPLoader, "DropCLIP": DropCLIP}
-NODE_DISPLAY_NAME_MAPPINGS = {"DroppableCLIPLoader": "CLIP Loader (droppable)", "DropCLIP": "Drop CLIP (free memory)"}
+def _strip_model(patcher):
+    """Free a diffusion model's weights in place. ComfyUI's own unload moves the weights to its offload
+    device, which on a Mac is the same RAM (and copies them first); this drops them instead."""
+    uuid = patcher.clone_base_uuid
+    for lm in list(mm.current_loaded_models):
+        if lm.model is not None and lm.model.clone_base_uuid == uuid:
+            if lm.model_finalizer is not None:
+                lm.model_finalizer.detach()
+            mm.current_loaded_models.remove(lm)
+    patcher.unpin_all_weights()
+    for d in (patcher.patches, patcher.backup, patcher.backup_buffers, patcher.object_patches_backup):
+        d.clear()
+    meta = torch.empty(0, device="meta")
+    for module in patcher.model.modules():
+        for name, p in module._parameters.items():
+            if p is not None:
+                module._parameters[name] = torch.nn.Parameter(meta, requires_grad=False)
+        for name, b in module._buffers.items():
+            if b is not None:
+                module._buffers[name] = meta
+        for name, v in list(vars(module).items()):
+            if isinstance(v, torch.Tensor):
+                object.__setattr__(module, name, meta)
+    patcher.model.dropped_by_model_drop = True
+
+
+class DropModel:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"value": (ANY, {"tooltip": "Wire the sampler's output through here so the drop runs after the model's last use."}),
+                             "model": ("MODEL", {"tooltip": "The diffusion model to free. Nothing may use it after this node."})}}
+
+    RETURN_TYPES = (ANY, "STRING")
+    RETURN_NAMES = ("value", "report")
+    FUNCTION = "drop"
+    CATEGORY = "loaders/memory"
+    DESCRIPTION = "Frees a diffusion model's weights now, without copying them to the CPU first, and returns Metal's cached memory to macOS."
+
+    @classmethod
+    def IS_CHANGED(cls, **kwargs):
+        return float("nan")
+
+    def drop(self, value, model):
+        t0 = time.time()
+        before = _mem()
+        _strip_model(model)
+        gc.collect()
+        mm.soft_empty_cache(force=True)
+        rep = f"Model Drop: freed the diffusion model in {time.time() - t0:.1f}s. {_fmt(before, _mem())}"
+        log.info(rep)
+        return (value, rep)
+
+
+class LoadDiffusionModelAfter:
+    @classmethod
+    def INPUT_TYPES(cls):
+        base = comfy_nodes.UNETLoader.INPUT_TYPES()
+        return {"required": dict(base["required"]),
+                "optional": {"after": (ANY, {"tooltip": "Anything: the model loads only once this is ready, e.g. the output of Drop Model."})}}
+
+    RETURN_TYPES = ("MODEL",)
+    FUNCTION = "load"
+    CATEGORY = "loaders/memory"
+    DESCRIPTION = "Load Diffusion Model that waits for its 'after' input, so a second model is not read into memory while the first one is still sampling."
+
+    def load(self, unet_name, weight_dtype, after=None):
+        gc.collect()
+        mm.soft_empty_cache(force=True)
+        return comfy_nodes.UNETLoader().load_unet(unet_name, weight_dtype)
+
+
+NODE_CLASS_MAPPINGS = {"DroppableCLIPLoader": DroppableCLIPLoader, "DropCLIP": DropCLIP,
+                       "DropModel": DropModel, "LoadDiffusionModelAfter": LoadDiffusionModelAfter}
+NODE_DISPLAY_NAME_MAPPINGS = {"DroppableCLIPLoader": "CLIP Loader (droppable)", "DropCLIP": "Drop CLIP (free memory)",
+                              "DropModel": "Drop Model (free memory)", "LoadDiffusionModelAfter": "Load Diffusion Model (after)"}

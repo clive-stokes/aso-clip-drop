@@ -17,7 +17,7 @@ With `config.json` set to `"core_clip_loader_types": ["minimax"]`, ComfyUI's own
 1. deletes every loaded droppable encoder,
 2. runs the garbage collector and `torch.mps.empty_cache()`, which hands Metal's cached blocks back to macOS.
 
-The next encode reloads the encoder from disk. `"empty_metal_cache_before_sampling": true` does step 2 even when no encoder was loaded. Set `core_clip_loader_types` to `[]` to turn automatic mode off and use only the nodes below. Each drop is logged as `CLIP Drop (before sampling): freed ...` with Metal and system memory before and after.
+The next encode reloads the encoder from disk. `"empty_metal_cache_before_sampling": true` does step 2 even when no encoder was loaded. Set `core_clip_loader_types` to `[]` to turn automatic mode off and use only the nodes below. Each drop is logged as `CLIP Drop (before sampling): freed ...` with Metal and system memory before and after. With ComfyUI's cache off (`--cache-none`) the encoder is usually released before sampling already; the log then says `no encoder left to free (ComfyUI already released it ...)` and the saving comes from returning Metal's cached memory.
 
 ## The nodes
 
@@ -55,6 +55,16 @@ At the drop: Metal allocated 14.9 -> 0.1 GiB, Metal driver 50.3 -> 1.3 GiB, syst
 | Output | | byte-identical | | byte-identical |
 
 Before the first sampling pass of the upscale graph, the Metal driver held 76 GiB; emptying the cache took it to 1.8 GiB and raised system available from 10 to 26 GiB. With ComfyUI's cache set to keep nothing, the encoder had already been released by then: the saving came from returning Metal's pool. The upscale refine pass itself (int8 diffusion model plus 1536x864x124 activations and the VAE decode) still peaks near the limit on 96 GB.
+
+## Model Drop: switching diffusion models in one graph
+
+For a graph that samples with one diffusion model and refines with another (for example a bf16 first pass, then an int8 upscale refine):
+
+**Drop Model (free memory)**: wire the first sampler's output through `value` and the first model into `model`. After that pass it deletes the model's weights in place, without ComfyUI's unload, which on a Mac copies them to "CPU" (the same RAM) first, and empties the Metal cache. Nothing may use that model afterwards; if something does, it stops with a clear error instead of sampling with empty weights.
+
+**Load Diffusion Model (after)**: Load Diffusion Model with an `after` input. Wire Drop Model's `value` into it so the second model is not read into memory while the first is still sampling.
+
+Measured (MiniMax H3 Ref2VA, bf16 first pass at 1344x768, 5 s, then int8 Regenerate 2K refine to 1920x1088): Drop Model freed the bf16 model in 1.9 s (Metal allocated 37.9 -> 0.0 GiB, system available 15 -> 46 GiB), and 75 GiB was free when the int8 refine loaded. The run took 11.5 minutes. The bf16 first pass itself still peaks high on 96 GB; Model Drop removes the cost of carrying it into the second pass.
 
 ## Trade
 
